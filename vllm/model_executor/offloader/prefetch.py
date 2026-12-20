@@ -11,7 +11,6 @@ graph captures, ensuring H2D copies are properly captured.
 
 from abc import ABC, abstractmethod
 from collections.abc import Generator
-from dataclasses import dataclass
 from typing import Any
 
 import torch
@@ -21,107 +20,29 @@ import torch.nn as nn
 import vllm.model_executor.offloader.prefetch_ops  # noqa: F401
 from vllm.logger import init_logger
 from vllm.model_executor.offloader.base import BaseOffloader, should_pin_memory
-from vllm.utils.torch_utils import get_dtype_size
 
 logger = init_logger(__name__)
 
 
-@dataclass(slots=True)
-class ParamInfo:
-    """Metadata about an offloaded parameter."""
-
-    name: str
-    shape: tuple[int, ...]
-    stride: tuple[int, ...]
-    dtype: torch.dtype
-
-    @property
-    def key(self) -> tuple[str, tuple[int, ...], tuple[int, ...], torch.dtype]:
-        """Unique key for buffer pool grouping.
-
-        Includes parameter name to prevent different parameters with the same
-        shape from sharing buffers within the same layer. Parameters with the
-        same name across different layers will share buffers (via slots).
-
-        Includes stride because parameters with same shape but different
-        strides need separate buffers to preserve memory layout.
-        """
-        return (self.name, self.shape, self.stride, self.dtype)
-
-    @property
-    def num_bytes(self) -> int:
-        """Size in bytes."""
-        numel = 1
-        for dim in self.shape:
-            numel *= dim
-        return numel * get_dtype_size(self.dtype)
-
-
 class StaticBufferPool:
-    """Pre-allocated GPU buffer pool for offloaded parameters.
+    """Allocate only the parameter layouts used by each slot during post_init."""
 
-    Allocates slot_capacity copies of each unique parameter
-    (name, shape, stride, dtype), allowing for double/triple buffering
-    during prefetch.
-
-    Buffer slots are reused circularly: layer N uses slot (N % slot_capacity).
-
-    The key includes parameter name to prevent different parameters within
-    the same layer from sharing buffers. Parameters with the same name
-    across different layers share buffers via the slot mechanism.
-    """
-
-    def __init__(
-        self,
-        param_infos: list[ParamInfo],
-        slot_capacity: int,
-        device: torch.device,
-    ):
-        self.slot_capacity = slot_capacity
-        self.total_bytes = 0
+    def __init__(self, device: torch.device):
         self._device = device
-
-        # Group by (shape, stride, dtype) - only allocate unique combinations
-        unique_params: dict[tuple, ParamInfo] = {}
-        for info in param_infos:
-            if info.key not in unique_params:
-                unique_params[info.key] = info
-
-        # Allocate buffers: key -> list of tensors (one per slot)
-        self._buffers: dict[tuple, list[torch.Tensor]] = {}
-        for key, info in unique_params.items():
-            slot_tensors = []
-            for _ in range(slot_capacity):
-                # Use empty_strided to preserve parameter's memory layout
-                buf = torch.empty_strided(
-                    size=info.shape,
-                    stride=info.stride,
-                    dtype=info.dtype,
-                    device=device,
-                )
-                slot_tensors.append(buf)
-                self.total_bytes += info.num_bytes
-            self._buffers[key] = slot_tensors
-
-        logger.debug(
-            "[StaticBufferPool] Allocated %d unique (name, shape, stride, dtype), "
-            "%d slots each, total %.4f GB",
-            len(unique_params),
-            slot_capacity,
-            self.total_bytes / 1e9,
-        )
+        self._buffers: dict[tuple, torch.Tensor] = {}
+        self.total_bytes = 0
 
     def get_buffer(
-        self,
-        name: str,
-        shape: tuple[int, ...],
-        stride: tuple[int, ...],
-        dtype: torch.dtype,
-        slot_idx: int,
+        self, name: str, source: torch.Tensor, slot_idx: int
     ) -> torch.Tensor:
-        """Get a static buffer for the given name/shape/stride/dtype/slot."""
-        key = (name, shape, stride, dtype)
-        return self._buffers[key][slot_idx % self.slot_capacity]
+        key = (slot_idx, name, source.shape, source.stride(), source.dtype)
+        if key not in self._buffers:
+            buffer = torch.empty_strided(
+                source.shape, source.stride(), dtype=source.dtype, device=self._device
+            )
+            self._buffers[key] = buffer
+            self.total_bytes += buffer.nbytes
+        return self._buffers[key]
 
 
 def _get_next_prefetch_index(
@@ -340,33 +261,14 @@ class PrefetchOffloader(BaseOffloader):
         (in _CpuParamOffloader.__init__), so GPU memory is available for the
         static buffer pool.
         """
-        # Sync CPU storage with current param.data BEFORE collecting param info.
-        # This is needed because process_weights_after_loading may have:
-        # 1. Transformed weights (quantization, transpose, etc.)
-        # 2. Created new CPU tensors via device_loading_context
-        # Our _cpu_storage would be stale otherwise.
+        if not self.module_offloaders:
+            return
+
+        # Weight processing may have changed parameter layouts or storage.
         for offloader in self.module_offloaders:
             offloader.sync_cpu_storage()
 
-        # Collect parameter info (now using synced CPU storage)
-        param_infos: list[ParamInfo] = []
-        device: torch.device | None = None
-
-        for offloader in self.module_offloaders:
-            param_infos.extend(offloader.get_param_infos())
-            if device is None:
-                device = offloader.device
-
-        if device is None:
-            # No modules to offload
-            return
-
-        # Allocate static buffer pool
-        self.buffer_pool = StaticBufferPool(
-            param_infos=param_infos,
-            slot_capacity=self.prefetch_step,
-            device=device,
-        )
+        self.buffer_pool = StaticBufferPool(self.module_offloaders[0].device)
 
         # Assign buffer slots and point parameters to GPU buffers
         for idx, offloader in enumerate(self.module_offloaders):
@@ -483,26 +385,6 @@ class _ModuleOffloader:
             for name in deleted:
                 del self._param_offloaders[name]
 
-    def get_param_infos(self) -> list[ParamInfo]:
-        """Get parameter metadata for buffer pool allocation.
-
-        Note: sync_cpu_storage() must be called before this method to ensure
-        _cpu_storage reflects the final processed weights (after quantization).
-        """
-        infos = []
-        for name, offloader in self._param_offloaders.items():
-            cpu_storage = offloader._cpu_storage
-            assert cpu_storage is not None, "CPU storage not initialized"
-            infos.append(
-                ParamInfo(
-                    name=name,
-                    shape=tuple(cpu_storage.shape),
-                    stride=tuple(cpu_storage.stride()),
-                    dtype=cpu_storage.dtype,
-                )
-            )
-        return infos
-
     def assign_buffer_slot(self, pool: StaticBufferPool, slot_idx: int):
         """Assign this module to a buffer slot in the pool.
 
@@ -517,13 +399,7 @@ class _ModuleOffloader:
         for name, offloader in self._param_offloaders.items():
             cpu_storage = offloader._cpu_storage
             assert cpu_storage is not None, "CPU storage not initialized"
-            buffer = pool.get_buffer(
-                name=name,
-                shape=tuple(cpu_storage.shape),
-                stride=tuple(cpu_storage.stride()),
-                dtype=cpu_storage.dtype,
-                slot_idx=slot_idx,
-            )
+            buffer = pool.get_buffer(name, cpu_storage, slot_idx)
             offloader.assign_static_buffer(buffer)
 
     def start_onload_to_static(self):
