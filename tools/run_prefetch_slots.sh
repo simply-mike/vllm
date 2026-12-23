@@ -38,6 +38,111 @@ HASH
         rm uv.tar.gz
     fi
     uv --version
+    if [[ ${1:-} == --model ]]; then
+        export VLLM_ENABLE_V1_MULTIPROCESSING=0 VLLM_WSL2_ENABLE_PIN_MEMORY=1
+        export VLLM_USE_FLASHINFER_SAMPLER=0 VLLM_NO_USAGE_STATS=1
+        export TOKENIZERS_PARALLELISM=false HF_HUB_DISABLE_PROGRESS_BARS=1
+        cat > model.py <<'PYTHON'
+import importlib.metadata
+import importlib.util
+import json
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+if len(sys.argv) == 1:
+    runs = []
+    for i, label in enumerate(("base", "candidate", "candidate", "base")):
+        print(f"Starting run {i + 1}/4: {label}", flush=True)
+        subprocess.run([sys.executable, "-u", __file__, label, str(i)], check=True)
+        runs.append(json.loads(Path(f"run-{i}.json").read_text()))
+    for r in runs:
+        assert r["tokens"] == runs[0]["tokens"], "Greedy output mismatch"
+        assert r["inputs"] == runs[0]["inputs"], "Prompt mismatch"
+        assert r["layouts"] == runs[0]["layouts"], "Offloaded layouts differ"
+    for a, b in ((runs[0], runs[1]), (runs[3], runs[2])):
+        saved = {k: (a[k] - b[k]) / 2**20 for k in ("pool", "peak", "reserved_peak")}
+        print("MiB saved (base - candidate)", saved)
+        assert saved["pool"] > 0, "No reduction in pool size"
+    print("PASS model: identical tokens and smaller pool. Inspect peaks and timings separately.")
+    sys.exit(0)
+
+label, index = sys.argv[1:]
+# Load exactly one validated file in this process without editing the installed wheel.
+name = "vllm.model_executor.offloader.prefetch"
+dist = importlib.metadata.distribution("vllm")
+original = Path(dist.locate_file(name.replace(".", "/") + ".py"))
+assert original.read_bytes() == Path("base.py").read_bytes(), "Wheel baseline differs"
+source = Path(label + ".py").resolve()
+
+
+class PrefetchFinder:
+    def find_spec(self, fullname, path, target=None):
+        if fullname == name:
+            return importlib.util.spec_from_file_location(name, source)
+
+
+sys.meta_path.insert(0, PrefetchFinder())
+import torch
+from vllm import LLM, SamplingParams
+from vllm.model_executor.offloader import get_offloader, should_pin_memory
+
+assert Path(sys.modules[name].__file__).resolve() == source
+assert torch.cuda.is_available() and should_pin_memory()
+revision = "2fc06364715b967f1860aea9cf38778875588b17"
+print(label, source, dist.version, torch.__version__, torch.cuda.get_device_name())
+llm = LLM(
+    model="Qwen/Qwen3.5-0.8B", revision=revision, tokenizer_revision=revision,
+    language_model_only=True, dtype="bfloat16", enforce_eager=True,
+    max_model_len=512, max_num_seqs=1, max_num_batched_tokens=512,
+    enable_prefix_caching=False, kv_cache_memory_bytes=512 * 2**20,
+    offload_group_size=2, offload_num_in_group=1, offload_prefetch_step=2,
+    offload_params={"in_proj_qkvz", "out_proj", "qkv_proj", "o_proj"},
+    seed=42, generation_config="vllm",
+)
+off = get_offloader()
+assert len(off.module_offloaders) == 12 and off.buffer_pool is not None
+layouts = [{n: list(p._cpu_storage.shape) for n, p in m._param_offloaders.items()}
+           for m in off.module_offloaders]
+print("Pool bytes", off.buffer_pool.total_bytes, "layouts", layouts)
+assert all(len(row) == 2 for row in layouts)
+prompts = ["Explain how a CPU cache works in three steps.",
+           "Write a Python function that merges two sorted lists.",
+           "Почему зимой дни короче, чем летом?"]
+params = SamplingParams(temperature=0, max_tokens=96, ignore_eos=True, detokenize=False)
+
+
+def generate(prompt):
+    return llm.generate([prompt], params, use_tqdm=False)[0]
+
+
+for prompt in prompts:
+    generate(prompt)
+torch.cuda.synchronize()
+torch.cuda.reset_peak_memory_stats()
+result = dict(label=label, revision=revision, pool=off.buffer_pool.total_bytes,
+              layouts=layouts, ready=torch.cuda.memory_allocated(),
+              inputs=[], tokens=[], seconds=[])
+for prompt in prompts * 2:
+    start = time.perf_counter()
+    response = generate(prompt)
+    torch.cuda.synchronize()
+    result["seconds"].append(time.perf_counter() - start)
+    ids = list(response.outputs[0].token_ids)
+    assert len(ids) == 96
+    result["inputs"].append(response.prompt_token_ids)
+    result["tokens"].append(ids)
+result.update(peak=torch.cuda.max_memory_allocated(),
+              reserved_peak=torch.cuda.max_memory_reserved(),
+              tps=576 / sum(result["seconds"]))
+Path(f"run-{index}.json").write_text(json.dumps(result))
+print(label, "generation peak MiB", result["peak"] / 2**20, "end-to-end tok/s", result["tps"])
+PYTHON
+        uv python install --no-bin 3.13.13
+        uv run --no-project --python 3.13.13 --with vllm==0.35.0 python -u model.py
+        return
+    fi
     cat > check.py <<'PYTHON'
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
@@ -241,4 +346,4 @@ PYTHON
     uv run --no-project --python 3.13.13 --with torch==2.14.0 --with numpy python -u check.py
 }
 echo "Preparing PyTorch and testing CUDA. Log: $out/run.log"
-run >run.log 2>&1
+run "$@" >run.log 2>&1
