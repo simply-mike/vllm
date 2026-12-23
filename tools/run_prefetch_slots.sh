@@ -38,7 +38,8 @@ HASH
         rm uv.tar.gz
     fi
     uv --version
-    if [[ ${1:-} == --model ]]; then
+    if [[ ${1:-} == --model || ${1:-} == --timing ]]; then
+        export SLOTS_MODE="$1"
         export VLLM_ENABLE_V1_MULTIPROCESSING=0 VLLM_WSL2_ENABLE_PIN_MEMORY=1
         export VLLM_USE_FLASHINFER_SAMPLER=0 VLLM_NO_USAGE_STATS=1
         export TOKENIZERS_PARALLELISM=false HF_HUB_DISABLE_PROGRESS_BARS=1
@@ -46,22 +47,71 @@ HASH
 import importlib.metadata
 import importlib.util
 import json
+import os
+import shutil
+import signal
 import subprocess
 import sys
 import time
 from pathlib import Path
 
+timing = os.environ.get("SLOTS_MODE") == "--timing"
+
+
+def execute(i, label):
+    cmd = [sys.executable, "-u", __file__, label, str(i)]
+    if not timing or not shutil.which("nvidia-smi"):
+        subprocess.run(cmd, check=True)
+        return
+    fields = "timestamp,index,clocks.sm,clocks.mem,temperature.gpu,power.draw,utilization.gpu"
+    with open(f"gpu-{i}.csv", "w") as log:
+        monitor = subprocess.Popen(
+            ["nvidia-smi", "--query-gpu=" + fields, "--format=csv,nounits",
+             "--loop-ms=500"], stdout=log, stderr=subprocess.STDOUT)
+        try:
+            subprocess.run(cmd, check=True)
+        finally:
+            if monitor.poll() is None:
+                monitor.send_signal(signal.SIGINT)
+                try:
+                    monitor.wait(timeout=3)
+                except subprocess.TimeoutExpired:
+                    monitor.kill()
+                    monitor.wait()
+    if Path(log.name).stat().st_size < 150:
+        print("GPU telemetry unavailable or incomplete:", log.name)
+
+
 if len(sys.argv) == 1:
     runs = []
-    for i, label in enumerate(("base", "candidate", "candidate", "base")):
-        print(f"Starting run {i + 1}/4: {label}", flush=True)
-        subprocess.run([sys.executable, "-u", __file__, label, str(i)], check=True)
+    order = "AA" + "ABBA" + "BAAB" + "AA" if timing else "ABBA"
+    for i, variant in enumerate(order):
+        label = "base" if variant == "A" else "candidate"
+        print(f"Starting run {i + 1}/{len(order)}: {label}", flush=True)
+        execute(i, label)
         runs.append(json.loads(Path(f"run-{i}.json").read_text()))
     for r in runs:
         assert r["tokens"] == runs[0]["tokens"], "Greedy output mismatch"
         assert r["inputs"] == runs[0]["inputs"], "Prompt mismatch"
         assert r["layouts"] == runs[0]["layouts"], "Offloaded layouts differ"
-    for a, b in ((runs[0], runs[1]), (runs[3], runs[2])):
+    pairs = [(0, 1), (3, 2)]
+    if timing:
+        pairs = [(2, 3), (5, 4), (7, 6), (8, 9)]
+        summary = []
+        for i, j in [(0, 1), *pairs, (10, 11)]:
+            for length in (96, 192):
+                def total(run, field):
+                    return sum(t for t, ids in zip(run[field], run["tokens"], strict=True)
+                               if len(ids) == length)
+
+                row = dict(first=i, second=j, comparison=order[i]+order[j], length=length)
+                for key in ("seconds", "prefill", "decode"):
+                    row[key] = 100 * (1 - total(runs[j], key) / total(runs[i], key))
+                summary.append(row)
+                print("Time saved (%)", row)
+        Path("summary.json").write_text(json.dumps(summary, indent=2))
+    for i, j in pairs:
+        a, b = runs[i], runs[j]
         saved = {k: (a[k] - b[k]) / 2**20 for k in ("pool", "peak", "reserved_peak")}
         print("MiB saved (base - candidate)", saved)
         assert saved["pool"] > 0, "No reduction in pool size"
@@ -100,7 +150,7 @@ llm = LLM(
     kv_cache_memory_bytes=512 * 2**20,
     offload_group_size=2, offload_num_in_group=1, offload_prefetch_step=2,
     offload_params={"in_proj_qkvz", "out_proj", "qkv_proj", "o_proj"},
-    seed=42, generation_config="vllm",
+    seed=42, generation_config="vllm", disable_log_stats=not timing,
 )
 off = get_offloader()
 assert len(off.module_offloaders) == 12 and off.buffer_pool is not None
@@ -111,32 +161,43 @@ assert all(len(row) == 2 for row in layouts)
 prompts = ["Explain how a CPU cache works in three steps.",
            "Write a Python function that merges two sorted lists.",
            "Почему зимой дни короче, чем летом?"]
-params = SamplingParams(temperature=0, max_tokens=96, ignore_eos=True, detokenize=False)
+lengths = (96, 192) if timing else (96,)
+params = {n: SamplingParams(temperature=0, max_tokens=n, ignore_eos=True,
+                            detokenize=False) for n in lengths}
+cases = [(prompt, n) for n in lengths for prompt in prompts]
 
 
-def generate(prompt):
-    return llm.generate([prompt], params, use_tqdm=False)[0]
+def generate(prompt, n):
+    return llm.generate([prompt], params[n], use_tqdm=False)[0]
 
 
-for prompt in prompts:
-    generate(prompt)
+for prompt, n in cases:
+    generate(prompt, n)
 torch.cuda.synchronize()
 torch.cuda.reset_peak_memory_stats()
 result = dict(label=label, revision=revision, pool=off.buffer_pool.total_bytes,
               layouts=layouts, ready=torch.cuda.memory_allocated(),
-              inputs=[], tokens=[], seconds=[])
-for prompt in prompts * 2:
+              inputs=[], tokens=[], seconds=[], prefill=[], decode=[], intervals=[])
+for prompt, n in cases * 2:
+    wall = time.time()
     start = time.perf_counter()
-    response = generate(prompt)
+    response = generate(prompt, n)
     torch.cuda.synchronize()
-    result["seconds"].append(time.perf_counter() - start)
+    elapsed = time.perf_counter() - start
+    result["seconds"].append(elapsed)
+    result["intervals"].append([wall, time.time()])
     ids = list(response.outputs[0].token_ids)
-    assert len(ids) == 96
+    assert len(ids) == n
     result["inputs"].append(response.prompt_token_ids)
     result["tokens"].append(ids)
+    if timing:
+        m = response.metrics
+        assert m and 0 < m.scheduled_ts < m.first_token_ts < m.last_token_ts, m
+        result["prefill"].append(m.first_token_ts - m.scheduled_ts)
+        result["decode"].append(m.last_token_ts - m.first_token_ts)
 result.update(peak=torch.cuda.max_memory_allocated(),
               reserved_peak=torch.cuda.max_memory_reserved(),
-              tps=576 / sum(result["seconds"]))
+              tps=sum(map(len, result["tokens"])) / sum(result["seconds"]))
 Path(f"run-{index}.json").write_text(json.dumps(result))
 print(label, "generation peak MiB", result["peak"] / 2**20, "end-to-end tok/s", result["tps"])
 PYTHON
