@@ -237,6 +237,7 @@ if not cpu:
             gc.collect()
 print("PASS", device)
 PYTHON
+    uv python install --no-bin 3.13.13
     uv run --no-project --python 3.13.13 --with torch==2.14.0 --with numpy python -u check.py
 }
 echo "Preparing PyTorch and testing CUDA. Log: $out/run.log"
